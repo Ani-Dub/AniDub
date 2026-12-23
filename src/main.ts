@@ -20,6 +20,7 @@ const API_URL = `${__ANIDUB_API_URL__}/dubs`;
 
 let cachedDubList: ListResponse | null = null;
 let currentPage: string | null = null;
+let listObserver: MutationObserver | null = null;
 
 // ----------------------
 // Utility Functions
@@ -171,52 +172,64 @@ const handleAnimePage = async () => {
   sidebar.insertBefore(wrapper, sidebar.children[statusIndex + 1]);
 };
 
+// Decorates whatever lists are rendered right now. Idempotent, so it can run on every mutation.
+const decorateLists = () => {
+  const lists = document.querySelectorAll<HTMLElement>(
+    "div.medialist div.lists > *",
+  );
+  for (const list of lists) {
+    const title = list.children[0]?.textContent;
+    if (title === "Planning") {
+      insertHeader(list, "dub-status", "Dub Status");
+      addDubStatusToAnimeList(list);
+    } else if (title === "Completed") {
+      insertHeader(list, "sequel-status", "Sequel Status");
+      addSequelStatusToCompletedList(list);
+    }
+  }
+};
+
 const handleAnimelistPage = async () => {
-  const listContainer = await waitForElement("div.medialist.table div.lists");
-
-  const findListByTitle = (title: string) =>
-    [...listContainer.children].find(
-      (list) => list.children[0].textContent === title,
-    ) as HTMLElement;
-
-  const planningList = findListByTitle("Planning");
-  const completedList = findListByTitle("Completed");
-
-  cachedDubList = await fetchDubList();
-  if (!cachedDubList) return;
-
-  if (planningList) {
-    insertHeader(planningList, "dub-status", "Dub Status");
-    await addDubStatusToAnimeList(planningList);
-    observeListChanges(planningList, addDubStatusToAnimeList);
+  const page = currentPage;
+  console.log("AniDub: fetching dub list");
+  const dubList = await fetchDubList();
+  if (!dubList) return;
+  if (page !== currentPage) {
+    console.log(`AniDub: page changed during fetch (${page} -> ${currentPage})`);
+    return;
   }
+  cachedDubList = dubList;
+  console.log(`AniDub: dub list loaded (${dubList.allDubs.length} entries)`);
 
-  if (completedList) {
-    insertHeader(completedList, "sequel-status", "Sequel Status");
-    await addSequelStatusToCompletedList(completedList);
-    observeListChanges(completedList, addSequelStatusToCompletedList);
-  }
+  // Watch body, not individual lists or div.page-content: AniList renders lists late,
+  // swaps them on filter/sort/tab changes, and can replace page-content itself.
+  let scheduled = false;
+  listObserver = new MutationObserver(() => {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(() => {
+      scheduled = false;
+      decorateLists();
+    });
+  });
+  listObserver.observe(document.body, {
+    childList: true,
+    subtree: true,
+  });
+  decorateLists();
+  console.log(
+    "AniDub: lists found:",
+    [...document.querySelectorAll("div.medialist div.lists > *")].map(
+      (l) => l.children[0]?.textContent,
+    ),
+  );
 };
 
 const insertHeader = (list: HTMLElement, className: string, label: string) => {
-  const headerRow = list.children[1].children[0];
+  const headerRow = list.children[1]?.children[0];
+  if (!headerRow || headerRow.querySelector(`.${className}`)) return;
   const header = createElementWithClasses("div", [className], label);
   headerRow.insertBefore(header, headerRow.children[2]);
-};
-
-const observeListChanges = (
-  list: HTMLElement,
-  callback: (list: HTMLElement) => Promise<void>,
-) => {
-  let currentLength = list.querySelectorAll("div.entry.row").length;
-  const observer = new MutationObserver(async () => {
-    const newLength = list.querySelectorAll("div.entry.row").length;
-    if (newLength !== currentLength) {
-      currentLength = newLength;
-      await callback(list);
-    }
-  });
-  observer.observe(list, { childList: true, subtree: true });
 };
 
 // ----------------------
@@ -297,6 +310,9 @@ const processPageChange = () => {
   const newPage = window.location.pathname;
   if (newPage === currentPage) return;
   currentPage = newPage;
+  console.log("AniDub: page", newPage);
+  listObserver?.disconnect();
+  listObserver = null;
 
   if (/user\/.+\/animelist/.test(newPage)) handleAnimelistPage();
   else if (/anime\/.+\/.+/.test(newPage)) handleAnimePage();
@@ -306,12 +322,8 @@ const processPageChange = () => {
 // Init
 // ----------------------
 
-(async () => {
-  const root = await waitForElement("div.page-content");
-  console.log("Anilist page content loaded");
-
-  processPageChange();
-
-  const observer = new MutationObserver(processPageChange);
-  observer.observe(root, { childList: true, attributes: true, subtree: true });
-})();
+processPageChange();
+new MutationObserver(processPageChange).observe(document.body, {
+  childList: true,
+  subtree: true,
+});
